@@ -1,0 +1,206 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+local function getUiParent()
+	if typeof(gethui) == "function" then
+		local ok, gui = pcall(gethui)
+		if ok and gui then
+			return gui
+		end
+	end
+	local okCore, core = pcall(function()
+		return CoreGui
+	end)
+	if okCore and core then
+		return core
+	end
+	return player:WaitForChild("PlayerGui")
+end
+
+local uiParent = getUiParent()
+if uiParent:FindFirstChild("DeltaClayFpsGui") then
+	uiParent.DeltaClayFpsGui:Destroy()
+end
+
+-- ==========================================
+-- 1. UI แสดงค่า FPS แบบเดิม
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "DeltaClayFpsGui"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.Parent = uiParent
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 180, 0, 58)
+mainFrame.Position = UDim2.new(0, 16, 0, 68)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+mainFrame.BackgroundTransparency = 0.12
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 12)
+corner.Parent = mainFrame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 255, 255)
+stroke.Transparency = 0.85
+stroke.Thickness = 1
+stroke.Parent = mainFrame
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -16, 0, 18)
+titleLabel.Position = UDim2.new(0, 12, 0, 6)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "CLAY FPS BOOSTER"
+titleLabel.TextColor3 = Color3.fromRGB(120, 200, 255)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 10
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = mainFrame
+
+local fpsLabel = Instance.new("TextLabel")
+fpsLabel.Size = UDim2.new(1, -16, 0, 28)
+fpsLabel.Position = UDim2.new(0, 12, 0, 22)
+fpsLabel.BackgroundTransparency = 1
+fpsLabel.Text = "FPS: --"
+fpsLabel.TextColor3 = Color3.fromRGB(80, 250, 150)
+fpsLabel.Font = Enum.Font.GothamBlack
+fpsLabel.TextSize = 20
+fpsLabel.TextXAlignment = Enum.TextXAlignment.Left
+fpsLabel.Parent = mainFrame
+
+local frameCount = 0
+local elapsedTime = 0
+
+RunService.RenderStepped:Connect(function(dt)
+	frameCount += 1
+	elapsedTime += dt
+	if elapsedTime >= 0.3 then
+		local currentFps = math.round(frameCount / elapsedTime)
+		fpsLabel.Text = "FPS: " .. tostring(currentFps)
+		if currentFps >= 60 then
+			fpsLabel.TextColor3 = Color3.fromRGB(80, 250, 150)
+		elseif currentFps >= 35 then
+			fpsLabel.TextColor3 = Color3.fromRGB(255, 210, 80)
+		else
+			fpsLabel.TextColor3 = Color3.fromRGB(255, 95, 95)
+		end
+		frameCount = 0
+		elapsedTime = 0
+	end
+end)
+
+-- ==========================================
+-- 2. ตั้งค่าโหมดผิวแบบดินน้ำมัน (SmoothPlastic)
+-- ==========================================
+local EFFECT_CLASSES = {
+	PointLight = true,
+	SpotLight = true,
+	SurfaceLight = true,
+	ParticleEmitter = true,
+	Trail = true,
+	Beam = true,
+	Fire = true,
+	Smoke = true,
+	Sparkles = true,
+	BloomEffect = true,
+	BlurEffect = true,
+	SunRaysEffect = true,
+	DepthOfFieldEffect = true,
+	ColorCorrectionEffect = true,
+}
+
+local function applyClayMaterial(part: BasePart)
+	if not part or not part.Parent then
+		return
+	end
+	pcall(function()
+		if part.Material ~= Enum.Material.SmoothPlastic then
+			part.Material = Enum.Material.SmoothPlastic
+		end
+		part.CastShadow = false
+	end)
+end
+
+-- ทยอยเปลี่ยนชิ้นส่วนที่มีอยู่เดิมให้เป็นผิวแบบดินน้ำมันแบบไม่ค้าง
+task.spawn(function()
+	local descendants = workspace:GetDescendants()
+	for i = 1, #descendants do
+		local obj = descendants[i]
+		if obj and obj.Parent and obj:IsA("BasePart") then
+			applyClayMaterial(obj)
+		end
+		if i % 150 == 0 then
+			task.wait()
+		end
+	end
+
+	pcall(function()
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			terrain.Decoration = false
+		end
+	end)
+end)
+
+-- ดักจับชิ้นส่วนใหม่ที่ถูกสร้างหรือโหลดขึ้นมาทีหลังแบบคิว
+local clayQueue: {BasePart} = {}
+
+workspace.DescendantAdded:Connect(function(obj)
+	if obj and obj:IsA("BasePart") then
+		table.insert(clayQueue, obj)
+	end
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(0.1)
+		local total = #clayQueue
+		if total > 0 then
+			local batch = math.min(total, 100)
+			for i = 1, batch do
+				local part = table.remove(clayQueue, 1)
+				if part and part.Parent then
+					applyClayMaterial(part)
+				end
+			end
+		end
+	end
+end)
+
+-- ==========================================
+-- 3. ลบเอฟเฟคแสงไฟและอนุภาคทุก 0.5 วินาที (แบ่งรอบไม่หน่วง)
+-- ==========================================
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+
+		pcall(function()
+			for _, item in ipairs(Lighting:GetChildren()) do
+				if EFFECT_CLASSES[item.ClassName] then
+					item:Destroy()
+				end
+			end
+			Lighting.GlobalShadows = false
+		end)
+
+		local items = workspace:GetDescendants()
+		for i = 1, #items do
+			local item = items[i]
+			if item and item.Parent and EFFECT_CLASSES[item.ClassName] then
+				pcall(function()
+					item:Destroy()
+				end)
+			end
+			if i % 450 == 0 then
+				task.wait()
+			end
+		end
+	end
+end)
