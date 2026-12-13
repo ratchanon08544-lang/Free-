@@ -1,0 +1,653 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local Lighting = game:GetService("Lighting")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- ==========================================
+-- ตั้งค่าตัวแปรขับรถ (ค่าเริ่มต้นตามที่ระบุ)
+-- ==========================================
+local ScriptEnabled = false
+local UiVisible = true
+local DriveSpeed = 18
+local HoverHeight = 2.5
+local TurnSmoothness = 0.16
+local AccelRate = 7
+local JumpPower = 38
+local JumpForwardBoost = 42
+local JumpMode = "JumpForward" -- "JumpOnly" หรือ "JumpForward"
+local AutoRampJumpEnabled = true
+local RampJumpCooldown = 0
+
+-- ==========================================
+-- ตั้งค่าตัวแปรผู้เล่น/เซิร์ฟ (หันหน้าหาคนใน 5 ม. + หมุนจักรยาน + ย้ายเซิร์ฟคนน้อยสุด)
+-- ==========================================
+local FaceNearest5mEnabled = false
+local FaceNearestRadius = 5.0
+
+local BikeOrbitThreatEnabled = false
+local BikeThreatRadius = 20.0
+local ShowThreatRing3D = true
+local BikeOrbitSpeed = 8.5
+local BikeOrbitDistance = 4.2
+local BikeReturnPos = nil
+local ThreatRingFolder = nil
+local TrackedPlayerBike = nil
+
+-- ==========================================
+-- ระบบ FPS ภาพมันฝรั่ง (ลบต้นไม้ พุ่มไม้ และลดรายละเอียดกราฟิก)
+-- ==========================================
+local PotatoFpsEnabled = false
+local HiddenFoliageParts = {}
+
+-- ==========================================
+-- พิกัดจุดขายกล่อง จุดฝากเงิน และจุดวางกล่อง
+-- ==========================================
+local SellerPositions = {
+	Vector3.new(384.8, 12.9, 83.0)
+}
+
+local BankDepositPos = Vector3.new(344.6, 12.8, -72.1)
+
+local DropoffPositions = {
+	Vector3.new(152.4, 13.1, -120.7),
+	Vector3.new(-83.7, 15.3, 224.8),
+	Vector3.new(-310.0, 12.2, -360.2),
+	Vector3.new(-296.6, 14.5, 62.4)
+}
+
+-- ==========================================
+-- ตั้งค่าตัวแปร Auto Farm, กันติดบัค, ฝากเงิน, เลือกกล่อง และระบบอ่าน/กดรหัส
+-- ==========================================
+local AutoFarmEnabled = false
+local AutoFarmStatus = "รอเริ่มทำงาน"
+local ShowPathLine = true
+local DismountDistance = 15.0
+local MaxCodeZoneDistance = 16.0
+local ForceBoxCount = 0
+local RunSessionId = 0
+local LastLockedVehicle = nil
+
+local SelectedBoxType = "กล่อง1" -- "กล่อง1" (นาฬิกาปลอม / reloje) หรือ "กล่อง2" (เครื่องใช้ไฟฟ้า / electronica)
+
+local StuckResetEnabled = true
+local StuckResetSeconds = 10.0
+
+local AutoDepositEnabled = true
+local DepositAmount = 6623
+local DepositClickWaitSeconds = 1.0
+
+local CodeDigitClickDelay = 0.35 -- หน่วงเวลากดแต่ละตัวเลข (วินาที) ไม่ให้กดเร็วเกินไป
+local FarmThread = nil
+
+local OrderedDropoffQueue = {}
+local OrderedDropoffIndex = 1
+local BlockedDropoffUntil = {}
+
+local BikeSpawnArgs = {
+	"car.request",
+	{
+		item = "9735269f3aae4a74888291d552608909"
+	}
+}
+
+local function GetBuyBoxArgs()
+	local goodName = (SelectedBoxType == "กล่อง2") and "electronica" or "relojes"
+	return {
+		"contra.buy",
+		{
+			good = goodName,
+			qty = 1
+		}
+	}
+end
+
+local AutoNavTarget = nil
+
+local MoveInput = Vector2.new(0, 0)
+local CurrentVel = Vector3.zero
+local VerticalVel = 0
+local IsDraggingJoy = false
+local ActiveTouch = nil
+
+-- ==========================================
+-- เลือก Parent Gui ที่ปลอดภัยกับ Executor ทุกตัว
+-- ==========================================
+local function GetSafeGuiParent()
+	local ok, g = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and g then return g end
+
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+	if pg then return pg end
+
+	return game:GetService("CoreGui")
+end
+
+local ParentGui = GetSafeGuiParent()
+
+pcall(function()
+	if ParentGui:FindFirstChild("CarDriveJoyOverlay") then
+		ParentGui:FindFirstChild("CarDriveJoyOverlay"):Destroy()
+	end
+end)
+
+-- ==========================================
+-- โฟลเดอร์วาดเส้นคำนวณเส้นทางใน Workspace
+-- ==========================================
+local PathFolder = nil
+pcall(function()
+	if Workspace:FindFirstChild("AutoFarmPathVisuals") then
+		Workspace:FindFirstChild("AutoFarmPathVisuals"):Destroy()
+	end
+	PathFolder = Instance.new("Folder")
+	PathFolder.Name = "AutoFarmPathVisuals"
+	PathFolder.Parent = Workspace
+end)
+
+local function ClearPathVisuals()
+	pcall(function()
+		if PathFolder then
+			PathFolder:ClearAllChildren()
+		end
+	end)
+end
+
+local function DrawPathWaypoints(points, color)
+	ClearPathVisuals()
+	if not ShowPathLine or not PathFolder or not points or #points < 2 then return end
+	color = color or Color3.fromRGB(255, 170, 40)
+
+	pcall(function()
+		for i = 1, #points - 1 do
+			local p1 = points[i] + Vector3.new(0, 1.2, 0)
+			local p2 = points[i + 1] + Vector3.new(0, 1.2, 0)
+			local dist = (p2 - p1).Magnitude
+			if dist > 0.1 then
+				local line = Instance.new("Part")
+				line.Anchored = true
+				line.CanCollide = false
+				line.CanQuery = false
+				line.Material = Enum.Material.Neon
+				line.Color = color
+				line.Transparency = 0.25
+				line.Size = Vector3.new(0.4, 0.4, dist)
+				line.CFrame = CFrame.lookAt(p1, p2) * CFrame.new(0, 0, -dist / 2)
+				line.Parent = PathFolder
+			end
+		end
+	end)
+end
+
+-- ==========================================
+-- วงแหวน 3D สีแดงแสดงระยะตรวจจับผู้เล่นเข้ามาใกล้
+-- ==========================================
+local RingSegmentsCount = 36
+local RingParts = {}
+
+local function EnsureThreatRing3D()
+	if ThreatRingFolder and ThreatRingFolder.Parent and #RingParts == RingSegmentsCount then
+		return true
+	end
+
+	pcall(function()
+		if Workspace:FindFirstChild("RedThreatZoneRing3D") then
+			Workspace:FindFirstChild("RedThreatZoneRing3D"):Destroy()
+		end
+	end)
+
+	RingParts = {}
+	ThreatRingFolder = Instance.new("Folder")
+	ThreatRingFolder.Name = "RedThreatZoneRing3D"
+	ThreatRingFolder.Parent = Workspace
+
+	local circumference = 2 * math.pi * math.max(1, BikeThreatRadius)
+	local segLen = math.max(0.5, (circumference / RingSegmentsCount) * 1.12)
+
+	for i = 1, RingSegmentsCount do
+		local seg = Instance.new("Part")
+		seg.Name = "RingSeg_" .. i
+		seg.Anchored = true
+		seg.CanCollide = false
+		seg.CanQuery = false
+		seg.CanTouch = false
+		seg.CastShadow = false
+		seg.Material = Enum.Material.Neon
+		seg.Color = Color3.fromRGB(255, 35, 45)
+		seg.Transparency = 0.22
+		seg.Size = Vector3.new(0.32, 0.22, segLen)
+		seg.Parent = ThreatRingFolder
+		table.insert(RingParts, seg)
+	end
+
+	return true
+end
+
+local function HideThreatRing3D()
+	for _, seg in ipairs(RingParts) do
+		pcall(function()
+			seg.Transparency = 1
+		end)
+	end
+end
+
+local function UpdateThreatRing3D(centerPos, radius)
+	if not ShowThreatRing3D or not BikeOrbitThreatEnabled or not centerPos then
+		HideThreatRing3D()
+		return
+	end
+
+	EnsureThreatRing3D()
+	local r = math.max(2, tonumber(radius) or BikeThreatRadius)
+	local circumference = 2 * math.pi * r
+	local segLen = math.max(0.5, (circumference / RingSegmentsCount) * 1.12)
+
+	local rp = RaycastParams.new()
+	local filter = { LocalPlayer.Character, ThreatRingFolder }
+	if PathFolder then table.insert(filter, PathFolder) end
+	rp.FilterDescendantsInstances = filter
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+
+	for i = 1, RingSegmentsCount do
+		local seg = RingParts[i]
+		if seg and seg.Parent then
+			local angle = ((i - 1) / RingSegmentsCount) * math.pi * 2
+			local nextAngle = (i / RingSegmentsCount) * math.pi * 2
+
+			local px = centerPos.X + math.cos(angle) * r
+			local pz = centerPos.Z + math.sin(angle) * r
+			local nx = centerPos.X + math.cos(nextAngle) * r
+			local nz = centerPos.Z + math.sin(nextAngle) * r
+
+			local hit1 = Workspace:Raycast(Vector3.new(px, centerPos.Y + 8, pz), Vector3.new(0, -30, 0), rp)
+			local y1 = hit1 and (hit1.Position.Y + 0.25) or (centerPos.Y - 1.5)
+
+			local hit2 = Workspace:Raycast(Vector3.new(nx, centerPos.Y + 8, nz), Vector3.new(0, -30, 0), rp)
+			local y2 = hit2 and (hit2.Position.Y + 0.25) or y1
+
+			local p1 = Vector3.new(px, y1, pz)
+			local p2 = Vector3.new(nx, y2, nz)
+			local mid = (p1 + p2) * 0.5
+
+			seg.Size = Vector3.new(0.32, 0.22, segLen)
+			seg.Transparency = 0.22
+			seg.CFrame = CFrame.lookAt(mid, p2)
+		end
+	end
+end
+
+-- ==========================================
+-- ระบบ FPS ภาพมันฝรั่ง: ลบต้นไม้/พุ่มไม้ + ปิดเอฟเฟกต์/วัสดุหนัก
+-- ==========================================
+local function IsFoliageObject(obj)
+	local n = string.lower(obj.Name)
+	local pName = string.lower((obj.Parent and obj.Parent.Name) or "")
+	local keywords = { "tree", "bush", "leaf", "leaves", "foliage", "grass", "plant", "shrub", "hedge", "ต้นไม้", "พุ่มไม้", "ใบไม้", "หญ้า" }
+	for _, kw in ipairs(keywords) do
+		if string.find(n, kw, 1, true) or string.find(pName, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function ApplyPotatoFpsMode(enable)
+	PotatoFpsEnabled = enable
+
+	pcall(function()
+		Lighting.GlobalShadows = not enable
+		Lighting.Brightness = enable and 1.2 or Lighting.Brightness
+		for _, eff in ipairs(Lighting:GetChildren()) do
+			if eff:IsA("PostEffect") or eff:IsA("Atmosphere") or eff:IsA("Sky") then
+				if enable then
+					eff:SetAttribute("OrigEnabled", eff.Enabled ~= false)
+					if eff:IsA("PostEffect") then
+						eff.Enabled = false
+					end
+				elseif eff:IsA("PostEffect") then
+					local orig = eff:GetAttribute("OrigEnabled")
+					if orig ~= nil then
+						eff.Enabled = orig
+					end
+				end
+			end
+		end
+	end)
+
+	pcall(function()
+		local terrain = Workspace:FindFirstChildOfClass("Terrain")
+		if terrain and enable then
+			terrain.Decoration = false
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 1
+		end
+	end)
+
+	if enable then
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj == PathFolder or obj == ThreatRingFolder then continue end
+			if obj:IsA("BasePart") then
+				if IsFoliageObject(obj) then
+					if HiddenFoliageParts[obj] == nil then
+						HiddenFoliageParts[obj] = {
+							Transparency = obj.Transparency,
+							CanCollide = obj.CanCollide,
+							CanQuery = obj.CanQuery
+						}
+					end
+					obj.Transparency = 1
+					obj.CanCollide = false
+					obj.CanQuery = false
+				else
+					obj.CastShadow = false
+					if obj.Material ~= Enum.Material.Neon then
+						obj.Material = Enum.Material.SmoothPlastic
+					end
+				end
+			elseif obj:IsA("Decal") or obj:IsA("Texture") or obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+				if IsFoliageObject(obj) then
+					if HiddenFoliageParts[obj] == nil then
+						HiddenFoliageParts[obj] = { Transparency = obj.Transparency or 0 }
+					end
+					if obj:IsA("Decal") or obj:IsA("Texture") then
+						obj.Transparency = 1
+					elseif obj:IsA("ParticleEmitter") or obj:IsA("Beam") then
+						obj.Enabled = false
+					end
+				elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") then
+					obj.Enabled = false
+				end
+			end
+		end
+	else
+		for obj, saved in pairs(HiddenFoliageParts) do
+			if obj and obj.Parent then
+				pcall(function()
+					if obj:IsA("BasePart") then
+						obj.Transparency = saved.Transparency
+						obj.CanCollide = saved.CanCollide
+						obj.CanQuery = saved.CanQuery
+					elseif (obj:IsA("Decal") or obj:IsA("Texture")) and saved.Transparency ~= nil then
+						obj.Transparency = saved.Transparency
+					elseif obj:IsA("ParticleEmitter") or obj:IsA("Beam") then
+						obj.Enabled = true
+					end
+				end)
+			end
+		end
+		HiddenFoliageParts = {}
+	end
+end
+
+-- ==========================================
+-- รันไฟล์ใน Autoexecute ของ Executor อัตโนมัติ
+-- ==========================================
+local function RunAutoExecuteScripts()
+	pcall(function()
+		if typeof(listfiles) == "function" and (typeof(readfile) == "function" or typeof(loadfile) == "function") then
+			local folders = { "autoexec", "AutoExecute", "autoexecute" }
+			for _, folder in ipairs(folders) do
+				local okList, files = pcall(listfiles, folder)
+				if okList and type(files) == "table" then
+					for _, filePath in ipairs(files) do
+						local lowerName = string.lower(tostring(filePath))
+						if string.sub(lowerName, -4) == ".lua" or string.sub(lowerName, -4) == ".txt" then
+							task.spawn(function()
+								pcall(function()
+									if typeof(loadfile) == "function" then
+										local fn = loadfile(filePath)
+										if type(fn) == "function" then
+											fn()
+											return
+										end
+									end
+									if typeof(readfile) == "function" and typeof(loadstring) == "function" then
+										local src = readfile(filePath)
+										local fn = loadstring(src)
+										if type(fn) == "function" then
+											fn()
+										end
+									end
+								end)
+							end)
+						end
+					end
+				end
+			end
+		end
+	end)
+end
+
+-- ==========================================
+-- ระบบย้ายเซิร์ฟไปห้องคนน้อยที่สุด (Server Hop - Lowest Player Count)
+-- ==========================================
+local ServerHopBusy = false
+local ServerHopStatusText = "พร้อมย้ายเซิร์ฟ"
+
+local function HttpRequestFunc(opts)
+	if typeof(request) == "function" then
+		return request(opts)
+	elseif typeof(http_request) == "function" then
+		return http_request(opts)
+	elseif syn and typeof(syn.request) == "function" then
+		return syn.request(opts)
+	end
+	return nil
+end
+
+local function HopToLowestPlayerServer(statusCallback)
+	if ServerHopBusy then return end
+	ServerHopBusy = true
+
+	local function setHopStatus(msg)
+		ServerHopStatusText = msg
+		if statusCallback then statusCallback(msg) end
+	end
+
+	task.spawn(function()
+		setHopStatus("กำลังค้นหาเซิร์ฟคนน้อยที่สุด...")
+		local placeId = game.PlaceId
+		local currentJobId = game.JobId
+		local bestServer = nil
+		local cursor = ""
+
+		for page = 1, 5 do
+			local url = string.format(
+				"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s",
+				placeId,
+				(cursor ~= "" and ("&cursor=" .. cursor) or "")
+			)
+
+			local rawBody = nil
+			local reqFn = HttpRequestFunc({ Url = url, Method = "GET" })
+			if reqFn and reqFn.StatusCode == 200 and reqFn.Body then
+				rawBody = reqFn.Body
+			else
+				local okGet, res = pcall(function()
+					return game:HttpGet(url)
+				end)
+				if okGet and type(res) == "string" then
+					rawBody = res
+				end
+			end
+
+			if not rawBody then
+				break
+			end
+
+			local okDecode, decoded = pcall(function()
+				return HttpService:JSONDecode(rawBody)
+			end)
+
+			if okDecode and type(decoded) == "table" and type(decoded.data) == "table" then
+				for _, srv in ipairs(decoded.data) do
+					if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= currentJobId then
+						local playing = tonumber(srv.playing) or 0
+						local maxPlayers = tonumber(srv.maxPlayers) or 0
+						if playing >= 0 and maxPlayers > 0 and playing < maxPlayers then
+							if not bestServer or playing < bestServer.playing then
+								bestServer = {
+									id = srv.id,
+									playing = playing,
+									maxPlayers = maxPlayers
+								}
+							end
+						end
+					end
+				end
+
+				if decoded.nextPageCursor and decoded.nextPageCursor ~= "" then
+					cursor = decoded.nextPageCursor
+				else
+					break
+				end
+			else
+				break
+			end
+		end
+
+		if bestServer then
+			setHopStatus(string.format("พบห้อง %d/%d คน -> กำลังย้าย...", bestServer.playing, bestServer.maxPlayers))
+			local okTp = pcall(function()
+				TeleportService:TeleportToPlaceInstance(placeId, bestServer.id, LocalPlayer)
+			end)
+			if not okTp then
+				pcall(function()
+					TeleportService:Teleport(placeId, LocalPlayer)
+				end)
+			end
+		else
+			setHopStatus("ไม่พบห้องอื่น -> ลองสุ่มย้ายเซิร์ฟ...")
+			pcall(function()
+				TeleportService:Teleport(placeId, LocalPlayer)
+			end)
+		end
+
+		task.wait(4)
+		ServerHopBusy = false
+	end)
+end
+
+-- ==========================================
+-- สร้าง ScreenGui หลัก + ปุ่ม 🗿 + ปุ่มสีแดงออกรถ + ปุ่มขับรถ + หน้าต่างตั้งค่าสวยทันสมัย
+-- ==========================================
+local JoyGui = Instance.new("ScreenGui")
+JoyGui.Name = "CarDriveJoyOverlay"
+JoyGui.ResetOnSpawn = false
+JoyGui.DisplayOrder = 999999
+JoyGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+JoyGui.Parent = ParentGui
+
+local MoaiBtn = Instance.new("TextButton")
+MoaiBtn.Name = "MoaiUiToggle"
+MoaiBtn.Size = UDim2.new(0, 46, 0, 46)
+MoaiBtn.Position = UDim2.new(0.03, 0, 0.06, 0)
+MoaiBtn.BackgroundColor3 = Color3.fromRGB(22, 26, 38)
+MoaiBtn.BackgroundTransparency = 0.05
+MoaiBtn.BorderSizePixel = 0
+MoaiBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+MoaiBtn.TextSize = 22
+MoaiBtn.Font = Enum.Font.SourceSansBold
+MoaiBtn.Text = "🗿"
+MoaiBtn.Active = true
+MoaiBtn.Draggable = true
+MoaiBtn.ZIndex = 50
+MoaiBtn.Parent = JoyGui
+Instance.new("UICorner", MoaiBtn).CornerRadius = UDim.new(1, 0)
+local MoaiStroke = Instance.new("UIStroke", MoaiBtn)
+MoaiStroke.Color = Color3.fromRGB(95, 195, 255)
+MoaiStroke.Thickness = 2
+
+local RedExitBtn = Instance.new("TextButton")
+RedExitBtn.Name = "RedBikeExitButton"
+RedExitBtn.Size = UDim2.new(0, 56, 0, 56)
+RedExitBtn.Position = UDim2.new(0.11, 0, 0.36, 0)
+RedExitBtn.BackgroundColor3 = Color3.fromRGB(220, 35, 45)
+RedExitBtn.BackgroundTransparency = 0.08
+RedExitBtn.BorderSizePixel = 2
+RedExitBtn.BorderColor3 = Color3.fromRGB(255, 130, 130)
+RedExitBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+RedExitBtn.Font = Enum.Font.SourceSansBold
+RedExitBtn.TextSize = 14
+RedExitBtn.Text = "ออกรถ"
+RedExitBtn.Active = true
+RedExitBtn.Draggable = true
+RedExitBtn.Visible = true
+RedExitBtn.ZIndex = 52
+RedExitBtn.Parent = JoyGui
+Instance.new("UICorner", RedExitBtn).CornerRadius = UDim.new(1, 0)
+
+local JoyRadius = 58
+local JoyBase = Instance.new("Frame")
+JoyBase.Size = UDim2.new(0, JoyRadius * 2, 0, JoyRadius * 2)
+JoyBase.Position = UDim2.new(0.08, 0, 0.60, 0)
+JoyBase.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+JoyBase.BackgroundTransparency = 0.45
+JoyBase.BorderSizePixel = 2
+JoyBase.BorderColor3 = Color3.fromRGB(90, 220, 140)
+JoyBase.Visible = false
+JoyBase.ZIndex = 20
+JoyBase.Parent = JoyGui
+Instance.new("UICorner", JoyBase).CornerRadius = UDim.new(1, 0)
+
+local KnobSize = 46
+local JoyKnob = Instance.new("Frame")
+JoyKnob.Size = UDim2.new(0, KnobSize, 0, KnobSize)
+JoyKnob.Position = UDim2.new(0.5, -KnobSize/2, 0.5, -KnobSize/2)
+JoyKnob.BackgroundColor3 = Color3.fromRGB(90, 220, 140)
+JoyKnob.BorderSizePixel = 0
+JoyKnob.ZIndex = 21
+JoyKnob.Parent = JoyBase
+Instance.new("UICorner", JoyKnob).CornerRadius = UDim.new(1, 0)
+
+local JumpPanel = Instance.new("Frame")
+JumpPanel.Name = "CarJumpPanel"
+JumpPanel.Size = UDim2.new(0, 126, 0, 84)
+JumpPanel.Position = UDim2.new(0.76, 0, 0.55, 0)
+JumpPanel.BackgroundColor3 = Color3.fromRGB(22, 24, 32)
+JumpPanel.BackgroundTransparency = 0.15
+JumpPanel.BorderSizePixel = 1
+JumpPanel.BorderColor3 = Color3.fromRGB(255, 195, 75)
+JumpPanel.Active = true
+JumpPanel.Draggable = true
+JumpPanel.Visible = false
+JumpPanel.ZIndex = 22
+JumpPanel.Parent = JoyGui
+Instance.new("UICorner", JumpPanel).CornerRadius = UDim.new(0, 10)
+
+local JumpBtn = Instance.new("TextButton")
+JumpBtn.Name = "CarJumpButton"
+JumpBtn.Size = UDim2.new(1, -10, 0, 40)
+JumpBtn.Position = UDim2.new(0, 5, 0, 5)
+JumpBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+JumpBtn.BorderSizePixel = 1
+JumpBtn.BorderColor3 = Color3.fromRGB(255, 195, 75)
+JumpBtn.TextColor3 = Color3.fromRGB(255, 215, 105)
+JumpBtn.Font = Enum.Font.SourceSansBold
+JumpBtn.TextSize = 17
+JumpBtn.Text = "กระโดดรถ"
+JumpBtn.ZIndex = 23
+JumpBtn.Parent = JumpPanel
+Instance.new("UICorner", JumpBtn).CornerRadius = UDim.new(0, 8)
+
+local ModeQuickBtn = Instance.new("TextButton")
+ModeQuickBtn.Name = "JumpModeQuickButton"
+ModeQuickBtn.Size = UDim2.new(1, -10, 0, 28)
+ModeQuickBtn.Position = UDim2.new(0, 5, 0, 50)
+ModeQuickBtn.BackgroundColor3 = Color3.fromRGB(30, 33, 44)
+ModeQuickBtn.BorderSizePixel = 0
+ModeQuickBtn.TextColor3 = Color3.fromRGB(140, 220, 255)
+ModeQuickBtn.Font = Enum.Font.SourceSansBold
+ModeQuickBtn.TextSize = 12
+ModeQui
