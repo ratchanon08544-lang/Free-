@@ -1,0 +1,152 @@
+-- [[ HoodSipe Low Hop - Delta Mobile Touch Fix ]] --
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+local pg = lp:WaitForChild("PlayerGui")
+
+for _, name in ipairs({"HoodSipeHopSafe", "HoodSipeHopUI", "HopDebugGui", "HoodSipeHopDelta"}) do
+	local old = pg:FindFirstChild(name)
+	if old then old:Destroy() end
+end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "HoodSipeHopDelta"
+sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Global
+sg.DisplayOrder = 2147483647
+sg.Parent = pg
+
+-- กรอบหลัก (ไม่ตั้ง Active = true เพื่อไม่ให้ขวางการกดปุ่มด้านใน)
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.new(0, 300, 0, 185)
+main.Position = UDim2.new(0.5, -150, 0.5, -92)
+main.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+main.BorderSizePixel = 0
+main.Active = false
+main.ZIndex = 1
+main.Parent = sg
+
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+local stroke = Instance.new("UIStroke", main)
+stroke.Thickness = 2
+stroke.Color = Color3.fromRGB(88, 101, 242)
+
+-- แถบหัว (ใช้ลากย้าย)
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 42)
+header.BackgroundColor3 = Color3.fromRGB(26, 30, 44)
+header.BorderSizePixel = 0
+header.Active = true
+header.ZIndex = 2
+header.Parent = main
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -90, 1, 0)
+title.Position = UDim2.new(0, 14, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "HoodSipe | Low Hop"
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.ZIndex = 3
+title.Parent = header
+
+-- ปุ่มพับเก็บ
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 30, 0, 30)
+minBtn.Position = UDim2.new(1, -72, 0.5, -15)
+minBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 78)
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 18
+minBtn.Active = true
+minBtn.ZIndex = 10
+minBtn.Parent = header
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 8)
+
+-- ปุ่มปิด
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 30, 0, 30)
+closeBtn.Position = UDim2.new(1, -36, 0.5, -15)
+closeBtn.BackgroundColor3 = Color3.fromRGB(215, 60, 75)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 15
+closeBtn.Active = true
+closeBtn.ZIndex = 10
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+-- กล่องสถานะ
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -24, 0, 42)
+status.Position = UDim2.new(0, 12, 0, 54)
+status.BackgroundColor3 = Color3.fromRGB(24, 28, 40)
+status.BorderSizePixel = 0
+status.Text = "ผู้เล่น: " .. #Players:GetPlayers() .. "/" .. Players.MaxPlayers .. " | พร้อมย้าย"
+status.TextColor3 = Color3.fromRGB(110, 235, 165)
+status.Font = Enum.Font.GothamMedium
+status.TextSize = 12
+status.ZIndex = 3
+status.Parent = main
+Instance.new("UICorner", status).CornerRadius = UDim.new(0, 10)
+
+-- ปุ่มย้ายเซิร์ฟหลัก (ZIndex สูงสุด + รองรับทัชตรง)
+local hopBtn = Instance.new("TextButton")
+hopBtn.Name = "HopBtn"
+hopBtn.Size = UDim2.new(1, -24, 0, 62)
+hopBtn.Position = UDim2.new(0, 12, 0, 108)
+hopBtn.BackgroundColor3 = Color3.fromRGB(79, 70, 229)
+hopBtn.BorderSizePixel = 0
+hopBtn.Text = "ย้ายไปเซิร์ฟคนน้อยที่สุด"
+hopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+hopBtn.Font = Enum.Font.GothamBold
+hopBtn.TextSize = 15
+hopBtn.AutoButtonColor = true
+hopBtn.Active = true
+hopBtn.ZIndex = 20
+hopBtn.Parent = main
+Instance.new("UICorner", hopBtn).CornerRadius = UDim.new(0, 12)
+
+-- ลากย้ายเฉพาะตอนลากที่ Header
+local dragging, dragStart, startPos
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = true
+		dragStart = input.Position
+		startPos = main.Position
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = false
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+		local delta = input.Position - dragStart
+		main.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+-- พับเก็บ / ปิด
+local isMin = false
+local function toggleMin()
+	isMin = not isMin
+	status.Visible = not isMin
+	hopBtn.Visible = not isMin
+	main.Size = isMin and UDim2.new(0, 300, 0, 42) or UDim2.new(0, 300, 0, 185)
+	min
